@@ -13,7 +13,7 @@ description =[[
 
 this script detects terraria servers
 
-terraria servers have a chanse to crash
+terraria servers have a chance to crash
 during scans/checks
 can mess with target's player cap.
 
