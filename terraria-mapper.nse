@@ -85,6 +85,7 @@ categories = {"version", "intrusive", "dos"}
 -----------------------------------------
 
 local vtable = { -- table of known versions
+  {329, "146 1461"},
   {326, "1458"},
   {325, "1457"},
   {319, "1456"},
@@ -101,7 +102,7 @@ local vtable = { -- table of known versions
   {273, "1444"},
   {272, "1443"},
   {271, "1442"},
-  {270, "1441"}, -- it's a guess, need a proof for 1441
+  {270, "1441"},
   {269, "144"},
   {248, "1436"},
   {247, "1435"},
@@ -123,6 +124,53 @@ local find_release=function(where,version)
 end
 
 -----------parsing functions-------------
+
+local curs_reader=function(payload)
+  local pos=1
+  return function(ty)
+    if type(ty)=='number' then
+      pos=pos+ty end
+
+    if ty=='u8' then
+      local buf=payload:byte(pos)
+      pos=pos + (buf~=nil and 1 or 0)
+      return buf
+
+    elseif ty=='u16' then
+      local buf = payload:sub(pos,pos+1)
+      pos=pos + #buf
+      if #payload~=2 then
+        return nil end
+      return ('<I2'):unpack(buf)
+
+    elseif ty=='u32' then
+      local buf = payload:sub(pos,pos+3)
+      pos=pos + #buf
+      if #payload~=4 then
+        return nil end
+      return ('<I4'):unpack(buf)
+
+    elseif ty=='bool' then
+      local buf=payload:byte(pos)
+      if buf==nil then
+        return nil end
+
+      pos=pos + 1
+      return buf>0
+
+    elseif ty=='string' then
+      local buf=payload:byte(pos)
+      if buf==nil then
+        return nil
+      elseif buf==0 then
+        return '' end
+
+      buf=payload:sub(pos+1,pos+buf)
+      pos=pos + #buf + 1
+      return buf
+    end
+  end
+end
 
 local packs
 packs = {
@@ -186,6 +234,55 @@ packs = {
       return string.char(self.ID, plen)..packdata.passwd:sub(1, plen)
     end,
   },
+  [0xa3] = {
+    ID = 0xa3, -- send server info to client (server)(146+)
+    deserializer=function(self, payload)
+      local result = {
+        ID=nil,
+        port=0,
+        name="",
+        host="",
+        w_width=0,
+        crimson=false,
+        game_mode=0,
+        max_players=0,
+        pl_online=0,
+        nothing="",
+        upnp=false,
+        upnp_addr="",
+        upnp_port=0,
+      }
+      if #payload < 16 then
+        return result
+      end
+
+      local creader=curs_reader(payload)
+      creader(1)
+
+      result.port=creader('u16')
+      result.name=creader('string')
+      result.host=creader('string')
+      result.w_width=creader('u16')
+      result.crimson=creader('bool')
+      result.game_mode=creader('u32')
+      result.max_players=creader('u8')
+      result.pl_online=creader('u8')
+      result.nothing=creader('string')
+      result.upnp=creader('bool')
+      if result.upnp then
+        result.upnp_addr=creader('string')
+        result.upnp_port=creader('u16')
+      end
+      if result.upnp~=nil and (~result.upnp or result.upnp_port~=nil) then
+        return result end
+
+      result.ID=self.ID
+      return result
+    end,
+    serializer=function(self, packdata)
+      return nil
+    end,
+  },
   deserialize = function(self, ID, payload)
     if type(self[ID]) == 'table' then
       return self[ID]:deserializer(payload)
@@ -231,6 +328,7 @@ local try_read_first = function(socket, try)
     [0x02] = {5, 260},    -- disconnect 
     [0x03] = {5, 5},      -- assign slot
     [0x25] = {3, 3},      -- request password
+    [0xa3] = {18,1041},   -- send server info
     [0x52] = {4, 0xffff}, -- load net module
   }
 
@@ -268,6 +366,7 @@ local ASNSLOT = 0x03 -- assign slot
 local LDNETMD = 0x52 -- load net module
 local SNDPSWD = 0x26 -- send password
 local REQPSWD = 0x25 -- request password
+local SNDSINF = 0xa3 -- send server info
 
 ---------------nmapping------------------
 
@@ -283,6 +382,7 @@ end
 action = function(host, port)
   local sock = nmap.new_socket()
   local terraria = false
+  local since146 = false
 
   -- bruteforce version or not
   local bf_version = stdnse.get_script_args('bf_v') or false
@@ -336,6 +436,10 @@ action = function(host, port)
     then -- it probably is a duck
 
     terraria=true
+    since146 = pack.ID==SNDSINF
+    if since146 then
+      pack=read_pack(sock, try) end
+
     port.version.name = "terraria"..(pack.ID==REQPSWD and "_password" or "")
     nmap.set_port_version(host, port)
   end
@@ -365,7 +469,10 @@ action = function(host, port)
         end
       end
 
-      -- stdnse.sleep(0.1)
+      if since146 then
+        pack=read_pack(sock, try) end
+
+      stdnse.sleep(0.1)
 
       try(sock:close())
 
@@ -388,46 +495,56 @@ action = function(host, port)
 
     end
   elseif pick_v then
+    local min_v = since146 and 329 or 0
+
     for _,vp in ipairs(vtable) do
       local vers, release = vp[1], vp[2]
       v=vers
+      if v<min_v then
+        break end
 
-      sock = nmap.new_socket()
+      if since146 or v<=326 then
 
-      try(sock:connect(host.ip, port.number))
+        sock = nmap.new_socket()
 
-      try(sock:send(
-        to_pack(packs:serialize(CONNECT,{message = "Terraria"..vers}))
-      ))
+        try(sock:connect(host.ip, port.number))
 
-      -- in case server spams with 0x52 packets first
-      for i = 1, 11 do
-        pack = read_pack(sock, try)
-        if pack.ID~=LDNETMD then
-          stdnse.debug(1, "pack.ID: 0x%02x,vers: %03d", pack.ID, vers)
-          break
-        end
-      end
+        try(sock:send(
+          to_pack(packs:serialize(CONNECT,{message = "Terraria"..vers}))
+        ))
 
-      -- stdnse.sleep(0.1)
-
-      try(sock:close())
-
-      if pack.ID == ASNSLOT or pack.ID==REQPSWD then
-        port.version.version = vers
-
-        -- if requires password
-        if pack.ID == REQPSWD then
-          port.version.name = port.version.name.."_password"
+        -- in case server spams with 0x52 packets first
+        for i = 1, 11 do
+          pack = read_pack(sock, try)
+          if pack.ID~=LDNETMD then
+            stdnse.debug(1, "pack.ID: 0x%02x,vers: %03d", pack.ID, vers)
+            break
+          end
         end
 
-        nmap.set_port_version(host, port)
-        return {version=vers, release=release}
+        if since146 then
+          pack=read_pack(sock, try) end
 
-      -- in case packet 0x52 still goes through
-      elseif pack.ID==LDNETMD then
-        nmap.log_write("stdout", "Packet 0x52 disrupted probe!!!")
-        return {version=0, release='unknown'}
+        stdnse.sleep(0.1)
+
+        try(sock:close())
+
+        if pack.ID == ASNSLOT or pack.ID==REQPSWD then
+          port.version.version = vers
+
+          -- if requires password
+          if pack.ID == REQPSWD then
+            port.version.name = port.version.name.."_password"
+          end
+
+          nmap.set_port_version(host, port)
+          return {version=vers, release=release}
+
+        -- in case packet 0x52 still goes through
+        elseif pack.ID==LDNETMD then
+          nmap.log_write("stdout", "Packet 0x52 disrupted probe!!!")
+          return {version=0, release='unknown'}
+        end
       end
 
     end
