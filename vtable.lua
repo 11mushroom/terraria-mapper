@@ -1,6 +1,7 @@
 return {
-  -- recomended sorting order is from latest to oldest
+  -- sorting order must be from latest to oldest
   -- as shown here:
+  {329, "146 1461"},
   {326, "1458"},
   {325, "1457"},
   {319, "1456"},
@@ -17,7 +18,7 @@ return {
   {273, "1444"},
   {272, "1443"},
   {271, "1442"},
-  {270, "1441"}, -- it's a guess, need a proof for 1441
+  {270, "1441"},
   {269, "144"},
   {248, "1436"},
   {247, "1435"},
